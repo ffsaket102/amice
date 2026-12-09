@@ -68,6 +68,8 @@ impl BytecodeImage {
 #[derive(Debug)]
 pub struct BytecodeEncoder<'a> {
     profile: &'a ProfilePackage,
+    /// 每次构建的 seed；`None` 保持纯 profile/函数派生的历史 key 行为（测试和旧产物）。
+    build_seed: Option<u64>,
 }
 
 impl<'a> BytecodeEncoder<'a> {
@@ -77,7 +79,20 @@ impl<'a> BytecodeEncoder<'a> {
     /// 调用方必须传入已经通过 `verify_profile` 的 package；encoder 会假设指令描述、
     /// decoder step 和 bytecode layout 已经内部一致。
     pub fn new(profile: &'a ProfilePackage) -> Self {
-        Self { profile }
+        Self {
+            profile,
+            build_seed: None,
+        }
+    }
+
+    /// 把每次构建的 VMP seed 混入 bytecode key。
+    ///
+    /// key 仍然随 descriptor 表一起加密下发（`DESC_BYTECODE_KEY`），runtime 不需要知道
+    /// seed 的来源；但公开 profile 不再能离线解码该构建的 bytecode，因为 `profile_key`
+    /// / `function_key` 的输入多了一个不公开的构建期随机量。
+    pub fn with_build_seed(mut self, build_seed: u64) -> Self {
+        self.build_seed = Some(build_seed);
+        self
     }
 
     /// 把 VM IR 编码为受保护的 `u8` 字节流。
@@ -95,7 +110,7 @@ impl<'a> BytecodeEncoder<'a> {
             anyhow::bail!("vm_virtualize requires a compressed code segment");
         }
 
-        let key = bytecode_key(self.profile, function);
+        let key = bytecode_key(self.profile, function, self.build_seed);
         let const_pool = ConstPool::from_function(function);
         let const_pool_bytes = encode_const_pool_values(&const_pool.values, key);
         let fake_count = if self.profile.bytecode.fake_instruction.enabled {
@@ -2015,14 +2030,26 @@ fn function_key(function: &VmFunction) -> u64 {
     key ^ 0xa6d3_9f74_c2b1_580d
 }
 
-fn bytecode_key(profile: &ProfilePackage, function: &VmFunction) -> u64 {
+fn bytecode_key(profile: &ProfilePackage, function: &VmFunction, build_seed: Option<u64>) -> u64 {
     // `polymorph.scope` 决定允许哪个表面发生变化。func scope 会让 opcode/key 选择绑定到
     // 具体 VM IR；module scope 则刻意只从已校验 profile 表面派生 key，使同一模块内所有
     // 被保护函数共享同一套多态计划。
-    match profile.runtime.polymorph_scope {
+    let key = match profile.runtime.polymorph_scope {
         RuntimeScope::Func => function_key(function),
         RuntimeScope::Module => profile_key(profile),
-    }
+    };
+    mix_build_seed(key, build_seed)
+}
+
+/// 把构建期 seed 混入 key。`None` 表示调用方要求历史上纯 profile 派生的 key。
+fn mix_build_seed(key: u64, build_seed: Option<u64>) -> u64 {
+    let Some(build_seed) = build_seed else {
+        return key;
+    };
+    let mut z = key.wrapping_add(build_seed ^ 0x8f2f_0e37_6c91_f0d5);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) | 1
 }
 
 fn profile_key(profile: &ProfilePackage) -> u64 {
@@ -4599,10 +4626,35 @@ pc = next # 执行继续到下一条字节码指令
         );
     }
 
+    #[test]
+    fn build_seed_changes_bytecode_key_and_stays_decodable() {
+        let profile = ProfilePackage::builtin_test().expect("profile");
+        verify_profile(&profile).expect("verified default profile");
+        let function = add_function();
+
+        let plain = BytecodeEncoder::new(&profile).encode(&function).expect("plain bytecode");
+        let seeded = BytecodeEncoder::new(&profile)
+            .with_build_seed(0x0123_4567_89ab_cdef)
+            .encode(&function)
+            .expect("seeded bytecode");
+
+        assert_ne!(plain.key, seeded.key);
+        assert_ne!(plain.bytes, seeded.bytes);
+        assert_eq!(execute_for_test(&profile, &plain, &[4, 9]), 13);
+        assert_eq!(execute_for_test(&profile, &seeded, &[4, 9]), 13);
+
+        // 同一 build seed 必须可复现，方便 CI 缓存与问题复现。
+        let repeated = BytecodeEncoder::new(&profile)
+            .with_build_seed(0x0123_4567_89ab_cdef)
+            .encode(&function)
+            .expect("repeated bytecode");
+        assert_eq!(seeded.key, repeated.key);
+        assert_eq!(seeded.bytes, repeated.bytes);
+    }
+
     fn add_function() -> VmFunction {
         add_function_named("add")
     }
-
     fn add_function_named(name: &str) -> VmFunction {
         let mut builder = VmFunctionBuilder::new(name, 2, 32);
         let entry = builder.new_label();

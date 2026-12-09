@@ -24,6 +24,11 @@ pub struct VmVirtualizeConfig {
     pub dump_bytecode: bool,
     /// 通过 debug 日志输出 VM lowering 结果。
     pub dump_lowering: bool,
+    /// 每次构建随机生成；显式设置可复现同一份 descriptor seed 与 bytecode key。
+    ///
+    /// 这个值不会以明文 `imm64` 出现在产物里：descriptor 表和 bytecode 都只用它做
+    /// 编译期加密，运行期通过秘密分享的私有全局恢复，见 `runtime::emit_seed_material`。
+    pub seed: u64,
 }
 
 impl Default for VmVirtualizeConfig {
@@ -35,6 +40,7 @@ impl Default for VmVirtualizeConfig {
             emit_markers: None,
             dump_bytecode: false,
             dump_lowering: false,
+            seed: rand::random(),
         }
     }
 }
@@ -65,6 +71,13 @@ impl EnvOverlay for VmVirtualizeConfig {
 
         if std::env::var("AMICE_VM_DUMP_LOWERING").is_ok() {
             self.dump_lowering = bool_var("AMICE_VM_DUMP_LOWERING", self.dump_lowering);
+        }
+
+        if let Ok(value) = std::env::var("AMICE_VM_SEED") {
+            match parse_seed(&value) {
+                Some(seed) => self.seed = seed,
+                None => warn!("Invalid AMICE_VM_SEED: {value}"),
+            }
         }
     }
 }
@@ -108,6 +121,16 @@ impl FunctionAnnotationsOverlay for VmVirtualizeConfig {
     }
 }
 
+/// 接受十进制或 `0x` 前缀十六进制，方便 CI 里复用工具链产出的 seed。
+fn parse_seed(value: &str) -> Option<u64> {
+    let value = value.trim();
+    let parsed = match value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => value.parse::<u64>(),
+    };
+    parsed.ok()
+}
+
 fn parse_scope(scope: &str) -> Option<RuntimeScope> {
     match scope.trim().parse() {
         Ok(scope) => Some(scope),
@@ -115,5 +138,34 @@ fn parse_scope(scope: &str) -> Option<RuntimeScope> {
             warn!("Ignoring invalid AMICE VM runtime scope: {err}");
             None
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vm_seed_defaults_are_random_and_explicit_values_are_preserved() {
+        let defaults = (0..8).map(|_| VmVirtualizeConfig::default().seed).collect::<Vec<_>>();
+        assert!(defaults.windows(2).any(|pair| pair[0] != pair[1]));
+
+        let omitted = (0..8)
+            .map(|_| serde_json::from_str::<VmVirtualizeConfig>("{}").unwrap().seed)
+            .collect::<Vec<_>>();
+        assert!(omitted.windows(2).any(|pair| pair[0] != pair[1]));
+
+        for seed in [0, 42, u64::MAX] {
+            let cfg: VmVirtualizeConfig = serde_json::from_str(&format!(r#"{{"seed":{seed}}}"#)).unwrap();
+            assert_eq!(cfg.seed, seed);
+        }
+    }
+
+    #[test]
+    fn vm_seed_env_accepts_decimal_and_hex() {
+        assert_eq!(parse_seed("42"), Some(42));
+        assert_eq!(parse_seed("0x2a"), Some(42));
+        assert_eq!(parse_seed(" 0X2A "), Some(42));
+        assert_eq!(parse_seed("not-a-seed"), None);
     }
 }

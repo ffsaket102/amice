@@ -92,6 +92,9 @@ impl AmicePass for VmVirtualize {
 
         if !prepared_virtualizations.is_empty() {
             apply_descriptor_virtualizations(module, prepared_virtualizations)?;
+            // wrapper/dispatcher 现在会 volatile 读取 seed 分享全局。原先由前面 pass 标好的
+            // readonly/readnone 摘要对这类读取不再成立，必须保守失效，否则 LTO 下会被错误优化。
+            module.invalidate_memory_attrs_for_volatile();
         }
 
         if changed {
@@ -115,6 +118,8 @@ struct PreparedVirtualization<'ctx> {
     bytecode: BytecodeImage,
     // 由源函数名清洗出的符号后缀，避免 LLVM symbol 里出现不适合内部符号的字符。
     safe_name: String,
+    // 本次构建的 VMP seed；同一次 pass 内所有函数共享，保证 descriptor 组解密一致。
+    build_seed: u64,
 }
 
 fn prepare_virtualization<'ctx>(
@@ -154,7 +159,9 @@ fn prepare_virtualization<'ctx>(
         debug!("lowering for {:?}: {vm_function:#?}", function.get_name());
     }
 
-    let bytecode = BytecodeEncoder::new(&profile).encode(&vm_function)?;
+    let bytecode = BytecodeEncoder::new(&profile)
+        .with_build_seed(cfg.seed)
+        .encode(&vm_function)?;
     if cfg.dump_bytecode {
         debug!(
             "bytecode for {:?}: key=0x{:016x}, package_bytes={}, code_bytes={}, dump:\n{}",
@@ -174,6 +181,7 @@ fn prepare_virtualization<'ctx>(
         native_calls,
         bytecode,
         safe_name,
+        build_seed: cfg.seed,
     })
 }
 
@@ -211,12 +219,14 @@ fn apply_descriptor_group<'ctx>(
         .context("descriptor group must not be empty")?;
     let emit_markers = profile.runtime.emit_markers;
     let safe_names = prepared.iter().map(|item| item.safe_name.as_str()).collect::<Vec<_>>();
-    let group_suffix = descriptor_group_suffix(&profile, &safe_names);
+    let build_seed = prepared.first().map(|item| item.build_seed).unwrap_or_default();
+    let group_suffix = descriptor_group_suffix(&profile, &safe_names, build_seed);
     let (bytecode_bytes, bytecode_placements) = module_runtime_bytecode_blob(&prepared);
     let native_bases = module_native_bases(&prepared);
     let bytecode_global = emit_runtime_bytecode_global(module, &group_suffix, &bytecode_bytes, emit_markers)?;
     let native_table_global = emit_module_native_call_table(module, &group_suffix, &prepared, emit_markers)?;
-    let descriptor_seed = descriptor_table_seed(&profile, &safe_names);
+    let descriptor_seed = descriptor_table_seed(&profile, &safe_names, build_seed);
+    let seed_material = runtime::emit_seed_material(module, &group_suffix, descriptor_seed, emit_markers)?;
     let descriptor_global = emit_descriptor_table(
         module,
         &group_suffix,
@@ -242,7 +252,7 @@ fn apply_descriptor_group<'ctx>(
         descriptor_words: (prepared.len() * runtime::DESCRIPTOR_FIELD_COUNT) as u32,
         native_table_global,
         descriptor_count: prepared.len(),
-        seed: descriptor_seed,
+        seed: seed_material,
     };
     let shared_runtime_opcodes = prepared
         .iter()
@@ -288,7 +298,7 @@ fn apply_descriptor_group<'ctx>(
                     prepared.original,
                     WrapperRuntime::Call { dispatch },
                     fn_index,
-                    descriptor_seed,
+                    seed_material,
                     &prepared.signature,
                     profile.abi.integer_returns.len(),
                     emit_markers,
@@ -320,7 +330,7 @@ fn apply_descriptor_group<'ctx>(
                         descriptor_data,
                     },
                     fn_index,
-                    descriptor_seed,
+                    seed_material,
                     &prepared.signature,
                     profile.abi.integer_returns.len(),
                     emit_markers,
@@ -651,7 +661,7 @@ fn rewrite_as_wrapper<'ctx>(
     original: FunctionValue<'ctx>,
     wrapper_runtime: WrapperRuntime<'ctx, '_>,
     fn_index: usize,
-    descriptor_seed: u64,
+    seed_material: runtime::SeedMaterial<'ctx>,
     signature: &translator::FunctionSignature,
     abi_return_count: usize,
     emit_markers: bool,
@@ -688,7 +698,15 @@ fn rewrite_as_wrapper<'ctx>(
 
     // dispatcher ABI 固定为：opaque fn_token、return slots、host argument slots。
     // wrapper 负责把原函数的整数和指针参数扩展或转换成 i64，再在返回时还原成原 LLVM 类型。
-    let fn_token = build_obfuscated_fn_token(&builder, i64_type, fn_index, descriptor_seed)?;
+    // token 由运行期恢复的 seed 计算，产物里不留下任何等于 seed 或 token 的常量。
+    let seed_value = runtime::emit_seed_value(&builder, i64_type, seed_material, "amice.vm.seed")?;
+    let fn_token = runtime::emit_obfuscated_fn_token(
+        &builder,
+        i64_type,
+        fn_index,
+        seed_value,
+        "amice.vm.fn.token",
+    )?;
 
     let arg_slots_type = i64_type.array_type(HOST_VM_MAX_ARGS as u32);
     let arg_slots = builder.build_alloca(arg_slots_type, "amice.vm.arg.slots")?;
@@ -792,71 +810,6 @@ fn rewrite_as_wrapper<'ctx>(
     finalize_virtualized_original(module, original, wrapper);
 
     Ok(())
-}
-
-fn build_obfuscated_fn_token<'ctx>(
-    builder: &amice_plugin::inkwell::builder::Builder<'ctx>,
-    i64_type: amice_plugin::inkwell::types::IntType<'ctx>,
-    fn_index: usize,
-    descriptor_seed: u64,
-) -> anyhow::Result<amice_plugin::inkwell::values::IntValue<'ctx>> {
-    let token = runtime::obfuscated_fn_token(descriptor_seed, fn_index);
-    let split_a = runtime::splitmix64(descriptor_seed ^ ((fn_index as u64) << 1) ^ 0x2b99_2ddf_a232_49d6);
-    let split_b = token.rotate_right(13).wrapping_sub(split_a);
-    let parts_type = i64_type.array_type(2);
-    let parts = builder.build_alloca(parts_type, "amice.vm.fn.token.parts")?;
-    for (index, value) in [split_a, split_b].into_iter().enumerate() {
-        let slot = builder.build_gep2(
-            parts_type,
-            parts,
-            &[i64_type.const_zero(), i64_type.const_int(index as u64, false)],
-            "amice.vm.fn.token.part.ptr",
-        )?;
-        builder.build_store(slot, i64_type.const_int(value, false))?;
-    }
-    let first = load_token_part(builder, i64_type, parts_type, parts, 0)?;
-    let second = load_token_part(builder, i64_type, parts_type, parts, 1)?;
-    let mixed = builder.build_int_add(first, second, "amice.vm.fn.token.mix")?;
-    rotate_left_i64_const(builder, i64_type, mixed, 13, "amice.vm.fn.token")
-}
-
-fn load_token_part<'ctx>(
-    builder: &amice_plugin::inkwell::builder::Builder<'ctx>,
-    i64_type: amice_plugin::inkwell::types::IntType<'ctx>,
-    parts_type: amice_plugin::inkwell::types::ArrayType<'ctx>,
-    parts: amice_plugin::inkwell::values::PointerValue<'ctx>,
-    index: u64,
-) -> anyhow::Result<amice_plugin::inkwell::values::IntValue<'ctx>> {
-    let ptr = builder.build_gep2(
-        parts_type,
-        parts,
-        &[i64_type.const_zero(), i64_type.const_int(index, false)],
-        "amice.vm.fn.token.part.load.ptr",
-    )?;
-    Ok(builder
-        .build_load2(i64_type, ptr, "amice.vm.fn.token.part")?
-        .into_int_value())
-}
-
-fn rotate_left_i64_const<'ctx>(
-    builder: &amice_plugin::inkwell::builder::Builder<'ctx>,
-    i64_type: amice_plugin::inkwell::types::IntType<'ctx>,
-    value: amice_plugin::inkwell::values::IntValue<'ctx>,
-    amount: u64,
-    name: &str,
-) -> anyhow::Result<amice_plugin::inkwell::values::IntValue<'ctx>> {
-    let amount = amount & 63;
-    if amount == 0 {
-        return Ok(value);
-    }
-    let left = builder.build_left_shift(value, i64_type.const_int(amount, false), &format!("{name}.left"))?;
-    let right = builder.build_right_shift(
-        value,
-        i64_type.const_int(64 - amount, false),
-        false,
-        &format!("{name}.right"),
-    )?;
-    Ok(builder.build_or(left, right, name)?)
 }
 
 fn finalize_virtualized_original<'ctx>(
@@ -1763,14 +1716,28 @@ fn safe_symbol_suffix(name: &str) -> String {
         .collect()
 }
 
-fn descriptor_group_suffix(profile: &ProfilePackage, safe_names: &[&str]) -> String {
+fn descriptor_group_suffix(profile: &ProfilePackage, safe_names: &[&str], build_seed: u64) -> String {
     let first = safe_names.first().copied().unwrap_or("module");
-    let hash = descriptor_table_seed(profile, safe_names);
-    format!("{}.n{}.h{:016x}", first, safe_names.len(), hash)
+    let seed = descriptor_table_seed(profile, safe_names, build_seed);
+    format!("{}.n{}.h{:016x}", first, safe_names.len(), opaque_symbol_hash(seed, build_seed))
 }
 
-fn descriptor_table_seed(profile: &ProfilePackage, safe_names: &[&str]) -> u64 {
+/// 内部符号后缀只用于唯一性，不能成为还原 seed 的入口。
+///
+/// 这里用 `DefaultHasher`（SipHash）而不是 `splitmix64`：splitmix64 是双射，
+/// 拿到后缀就能反推 seed；SipHash 的输出无法在可行时间内反推输入。
+fn opaque_symbol_hash(seed: u64, build_seed: u64) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    seed.hash(&mut hasher);
+    build_seed.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn descriptor_table_seed(profile: &ProfilePackage, safe_names: &[&str], build_seed: u64) -> u64 {
     let mut state = runtime::splitmix64(0x8f2f_0e37_6c91_f0d5 ^ profile.manifest.version as u64);
+    // 每次构建的 seed 必须进入 descriptor seed，否则同一份源码/同一 profile 会产出
+    // 完全相同的 descriptor 加密常量，静态工具可以跨构建复用解密结果。
+    state = stable_mix_bytes(state, &build_seed.to_le_bytes());
     state = stable_mix_bytes(state, profile.manifest.name.as_bytes());
     state = stable_mix_bytes(state, format!("{:?}", profile.runtime.scope).as_bytes());
     state = stable_mix_bytes(state, format!("{:?}", profile.runtime.entry).as_bytes());

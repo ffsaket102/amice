@@ -988,7 +988,7 @@ dispatch CFG 入口先反解 `fn_token` 得到 `fn_index`，检查 `fn_index < d
 - `native_base` 和 `native_count`：指向模块级 native table 中当前函数可用 thunk 的连续区间。
 - `guard`：由 table seed 和 `fn_index` 派生的校验值。
 
-descriptor table 必须是 private global。生产默认不能使用 `.amice.vm.*` 可读符号名；只有 `runtime.emit_markers=true` 或 `AMICE_VM_EMIT_MARKERS=true` 时，才允许生成 `.amice.vm.descriptor_table.*` 这类测试/调试名。descriptor 字段不能明文存储：编译期用固定、可复现的 splitmix64/mix64 派生 field key，并对每个字段做 rotate、xor 和 add 组合；dispatcher 内部使用同一套可复现算法按 `fn_index` 和 field id 解密。token 也不能是裸 `fn_index`：wrapper 必须由 `fn_index` 派生 opaque token，并用拆分 immediate 的计算序列构造；dispatcher 再执行反向 affine/rotate 变换得到 `fn_index`。
+descriptor table 必须是 private global。生产默认不能使用 `.amice.vm.*` 可读符号名；只有 `runtime.emit_markers=true` 或 `AMICE_VM_EMIT_MARKERS=true` 时，才允许生成 `.amice.vm.descriptor_table.*` 这类测试/调试名。descriptor 字段不能明文存储：编译期用 `AMICE_VM_SEED`（默认每次构建随机）参与派生的 splitmix64/mix64 field key，并对每个字段做 rotate、xor 和 add 组合；dispatcher 内部使用同一套算法按 `fn_index` 和 field id 解密。table seed 不得以明文 `imm64` 出现：编译期把它拆成 3 个随机分享字加 1 个 `seed ^ splitmix(w0) ^ splitmix(w1) ^ splitmix(w2)` 写入 private 只读全局，运行期用 volatile load 重建 seed，阻止优化把恢复链折回常量。bytecode key 同样必须混入该构建 seed，公开 profile 不能离线解码另一份构建的 bytecode。token 也不能是裸 `fn_index`：wrapper 必须由运行期 seed 派生 opaque token（所有 seed 派生量在运行期计算，不落常量）；dispatcher 再执行反向 affine/rotate 变换得到 `fn_index`。
 
 `runtime.vm` 也必须使用精确语法：`bank x range x0..x31 type u64`、`bank q range q0..q64 type v128`、`alias name = xN|qN`、`pc: label`、`runtime.entry = call|inline`、`runtime.emit_markers = true|false` 和增强开关 `enhance name = enabled|disabled|func`。alias 缺少 `=`、bank 行存在尾部 token、control-state slot 的类型含多余 token、`runtime.entry` 不是 `call` 或 `inline`，或 enhancement 名称不在白名单内，都必须在 profile parser/verifier 阶段失败。
 
@@ -1004,6 +1004,7 @@ Verifier 必须拒绝不在本节枚举内的 dispatch 策略或 runtime 增强�
 | `AMICE_VM_PROFILE_PATH`  | profile package 路径                                |
 | `AMICE_VM_RUNTIME_SCOPE` | 覆盖 profile 中的 runtime scope，仅允许 `func` 或 `module` |
 | `AMICE_VM_EMIT_MARKERS`  | 显式生成 VMP 测试/调试 marker；生产默认 `false`             |
+| `AMICE_VM_SEED`          | 每次构建 seed；默认随机，显式设置可复现构建             |
 | `AMICE_VM_DUMP_BYTECODE` | 调试输出 bytecode                                     |
 | `AMICE_VM_DUMP_LOWERING` | 调试输出 LLVM IR 到 VM IR 的 lowering 结果                |
 

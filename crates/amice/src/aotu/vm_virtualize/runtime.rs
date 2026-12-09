@@ -8,7 +8,7 @@
 //! handler 的 opcode、operand 顺序和 semantic program 来自 profile。此文件只把已校验的
 //! semantic AST 匹配到当前支持的有限 handler template，并据此生成 LLVM IR；不会执行 profile 文本。
 
-use amice_llvm::inkwell2::BuilderExt;
+use amice_llvm::inkwell2::{BuilderExt, ModuleExt};
 use amice_llvm::ptr_type;
 use amice_plugin::inkwell::attributes::{Attribute, AttributeLoc};
 use amice_plugin::inkwell::basic_block::BasicBlock;
@@ -19,8 +19,8 @@ use amice_plugin::inkwell::llvm_sys::prelude::LLVMValueRef;
 use amice_plugin::inkwell::module::{Linkage, Module};
 use amice_plugin::inkwell::types::{ArrayType, FunctionType, IntType, PointerType};
 use amice_plugin::inkwell::values::{
-    AsValueRef, BasicMetadataValueEnum, BasicValue, FloatValue, FunctionValue, GlobalValue, IntValue, PointerValue,
-    UnnamedAddress,
+    AsValueRef, BasicMetadataValueEnum, BasicValue, FloatValue, FunctionValue, GlobalValue, IntValue,
+    PointerValue, UnnamedAddress,
 };
 use amice_plugin::inkwell::{
     AddressSpace, AtomicOrdering, AtomicRMWBinOp, FloatPredicate as LlvmFloatPredicate, IntPredicate,
@@ -65,6 +65,100 @@ const DESC_GUARD: usize = 7;
 const FN_TOKEN_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
 const FN_TOKEN_MUL_INV: u64 = 0xf1de_83e1_9937_733d;
 
+/// `SeedMaterial` 私有全局中的 i64 字数：3 个随机掩码 + 1 个 seed 分享字。
+const SEED_SHARE_COUNT: u32 = 4;
+
+/// runtime 恢复 descriptor/bytecode seed 所需的私有材料。
+///
+/// seed 被拆成 4 个字写入只读私有全局：其中 3 个字是每次构建随机生成的掩码，
+/// 第 4 个字是 `seed ^ splitmix(w0) ^ splitmix(w1) ^ splitmix(w2)`。产物里既没有等于
+/// seed 的 `imm64`，也没有任何单个全局字能直接还原 seed；runtime 必须真正执行这条
+/// 恢复链才能拿到解密 descriptor 表所需的 seed。
+#[derive(Clone, Copy)]
+pub(crate) struct SeedMaterial<'ctx> {
+    words_global: GlobalValue<'ctx>,
+}
+
+/// 生成 seed 分享全局。每次构建的新 seed 会得到新的随机分享，因此同一 profile、
+/// 同一函数集合在不同构建里不再产生可复用的 descriptor 解密常量。
+pub(crate) fn emit_seed_material<'ctx>(
+    module: &mut Module<'ctx>,
+    group_suffix: &str,
+    seed: u64,
+    emit_markers: bool,
+) -> anyhow::Result<SeedMaterial<'ctx>> {
+    let ctx = module.get_context();
+    let i64_type = ctx.i64_type();
+    let w0: u64 = rand::random();
+    let w1: u64 = rand::random();
+    let w2: u64 = rand::random();
+    let w3 = seed ^ splitmix64(w0) ^ splitmix64(w1) ^ splitmix64(w2);
+    let values = [w0, w1, w2, w3]
+        .into_iter()
+        .map(|word| i64_type.const_int(word, false))
+        .collect::<Vec<_>>();
+    let array = amice_llvm::const_array(i64_type, &values);
+    let name = if emit_markers {
+        format!(".amice.vm.seed_material.{group_suffix}")
+    } else {
+        opaque_runtime_helper_symbol("smm", group_suffix, false)
+    };
+    let global = module.add_global(i64_type.array_type(SEED_SHARE_COUNT), None, &name);
+    global.set_initializer(&array);
+    global.set_constant(true);
+    global.set_linkage(Linkage::Private);
+    module.append_to_compiler_used(global);
+    Ok(SeedMaterial { words_global: global })
+}
+
+/// 以 volatile 读回分享字并重建 seed。
+///
+/// volatile 是这里的关键：它阻止 LLVM 把恢复链折叠回常量，否则优化又会把 seed 直接
+/// 变回 `imm64` 常量，Phase 2 就失去意义。
+pub(crate) fn emit_seed_value<'ctx>(
+    builder: &amice_plugin::inkwell::builder::Builder<'ctx>,
+    i64_type: IntType<'ctx>,
+    material: SeedMaterial<'ctx>,
+    name: &str,
+) -> anyhow::Result<IntValue<'ctx>> {
+    let mut accumulator: Option<IntValue<'ctx>> = None;
+    for index in 0..SEED_SHARE_COUNT as u64 {
+        let slot = builder.build_in_bounds_gep2(
+            i64_type,
+            material.words_global.as_pointer_value(),
+            &[i64_type.const_zero(), i64_type.const_int(index, false)],
+            &format!("{name}.word.ptr"),
+        )?;
+        let word = volatile_load_i64(builder, i64_type, slot, &format!("{name}.word.{index}"))?;
+        let component = if index + 1 == u64::from(SEED_SHARE_COUNT) {
+            // 最后一个字是 seed 分享字，直接参与异或。
+            word
+        } else {
+            emit_splitmix64(builder, i64_type, word, &format!("{name}.word.{index}.mix"))?
+        };
+        accumulator = Some(match accumulator {
+            Some(previous) => builder.build_xor(previous, component, &format!("{name}.acc.{index}"))?,
+            None => component,
+        });
+    }
+    accumulator.ok_or_else(|| anyhow::anyhow!("seed material must contain at least one word"))
+}
+
+fn volatile_load_i64<'ctx>(
+    builder: &amice_plugin::inkwell::builder::Builder<'ctx>,
+    i64_type: IntType<'ctx>,
+    ptr: PointerValue<'ctx>,
+    name: &str,
+) -> anyhow::Result<IntValue<'ctx>> {
+    let loaded = builder.build_load2(i64_type, ptr, name)?;
+    // seed 分享字必须 volatile 读取，否则优化会把恢复链折回常量。
+    loaded
+        .as_instruction_value()
+        .context("seed share load should produce an instruction")?
+        .set_volatile(true)?;
+    Ok(loaded.into_int_value())
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DescriptorRuntimeData<'ctx> {
     pub bytecode_global: GlobalValue<'ctx>,
@@ -72,7 +166,7 @@ pub(crate) struct DescriptorRuntimeData<'ctx> {
     pub descriptor_words: u32,
     pub native_table_global: GlobalValue<'ctx>,
     pub descriptor_count: usize,
-    pub seed: u64,
+    pub seed: SeedMaterial<'ctx>,
 }
 
 pub(crate) fn splitmix64(value: u64) -> u64 {
@@ -82,14 +176,6 @@ pub(crate) fn splitmix64(value: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-pub(crate) fn obfuscated_fn_token(seed: u64, fn_index: usize) -> u64 {
-    let mixed = (fn_index as u64)
-        .wrapping_mul(FN_TOKEN_MUL)
-        .wrapping_add(token_add(seed))
-        ^ token_xor(seed);
-    mixed.rotate_left(token_rot(seed) as u32)
-}
-
 pub(crate) fn descriptor_guard(seed: u64, fn_index: usize) -> u64 {
     splitmix64(seed ^ (fn_index as u64).wrapping_mul(0xd1b5_4a32_d192_ed03) ^ 0xa826_9d7b_5a21_1f4d)
 }
@@ -97,18 +183,6 @@ pub(crate) fn descriptor_guard(seed: u64, fn_index: usize) -> u64 {
 pub(crate) fn encrypt_descriptor_field(seed: u64, fn_index: usize, field_index: usize, plain: u64) -> u64 {
     let key = descriptor_field_key(seed, fn_index as u64, field_index as u64);
     (plain.rotate_left(key.rot as u32) ^ key.mask).wrapping_add(key.add)
-}
-
-fn token_add(seed: u64) -> u64 {
-    splitmix64(seed ^ 0x4f1b_6d86_32c7_49e1)
-}
-
-fn token_xor(seed: u64) -> u64 {
-    splitmix64(seed ^ 0xb204_9f63_a8ce_9d35)
-}
-
-fn token_rot(seed: u64) -> u64 {
-    (splitmix64(seed ^ 0x63d2_97f8_9b44_0c11) & 63).max(1)
 }
 
 #[derive(Clone, Copy)]
@@ -1266,7 +1340,8 @@ fn emit_dispatch_cfg<'ctx>(
         )?;
     }
 
-    let fn_index = decode_fn_token(&builder, i64_type, fn_token, descriptor_data.seed)?;
+    let seed = emit_seed_value(&builder, i64_type, descriptor_data.seed, "descriptor.seed")?;
+    let fn_index = decode_fn_token(&builder, i64_type, fn_token, seed)?;
     let index_ok = builder.build_int_compare(
         IntPredicate::ULT,
         fn_index,
@@ -1281,12 +1356,12 @@ fn emit_dispatch_cfg<'ctx>(
         i64_type,
         descriptor_data.descriptor_global,
         descriptor_data.descriptor_words,
-        descriptor_data.seed,
+        seed,
         fn_index,
         DESC_GUARD,
         "guard",
     )?;
-    let expected_guard = emit_descriptor_guard(&builder, i64_type, descriptor_data.seed, fn_index)?;
+    let expected_guard = emit_descriptor_guard(&builder, i64_type, seed, fn_index)?;
     let guard_ok = builder.build_int_compare(IntPredicate::EQ, guard, expected_guard, "descriptor.guard.ok")?;
     builder.build_conditional_branch(guard_ok, descriptor_ready, default_return)?;
 
@@ -1296,7 +1371,7 @@ fn emit_dispatch_cfg<'ctx>(
         i64_type,
         descriptor_data.descriptor_global,
         descriptor_data.descriptor_words,
-        descriptor_data.seed,
+        seed,
         fn_index,
         DESC_CODE_OFFSET,
         "code.offset",
@@ -1306,7 +1381,7 @@ fn emit_dispatch_cfg<'ctx>(
         i64_type,
         descriptor_data.descriptor_global,
         descriptor_data.descriptor_words,
-        descriptor_data.seed,
+        seed,
         fn_index,
         DESC_CODE_LEN,
         "code.len",
@@ -1316,7 +1391,7 @@ fn emit_dispatch_cfg<'ctx>(
         i64_type,
         descriptor_data.descriptor_global,
         descriptor_data.descriptor_words,
-        descriptor_data.seed,
+        seed,
         fn_index,
         DESC_CONST_POOL_OFFSET,
         "const.pool.offset",
@@ -1326,7 +1401,7 @@ fn emit_dispatch_cfg<'ctx>(
         i64_type,
         descriptor_data.descriptor_global,
         descriptor_data.descriptor_words,
-        descriptor_data.seed,
+        seed,
         fn_index,
         DESC_CONST_POOL_LEN,
         "const.pool.len",
@@ -1336,7 +1411,7 @@ fn emit_dispatch_cfg<'ctx>(
         i64_type,
         descriptor_data.descriptor_global,
         descriptor_data.descriptor_words,
-        descriptor_data.seed,
+        seed,
         fn_index,
         DESC_BYTECODE_KEY,
         "bytecode.key",
@@ -1346,7 +1421,7 @@ fn emit_dispatch_cfg<'ctx>(
         i64_type,
         descriptor_data.descriptor_global,
         descriptor_data.descriptor_words,
-        descriptor_data.seed,
+        seed,
         fn_index,
         DESC_NATIVE_BASE,
         "native.base",
@@ -1356,7 +1431,7 @@ fn emit_dispatch_cfg<'ctx>(
         i64_type,
         descriptor_data.descriptor_global,
         descriptor_data.descriptor_words,
-        descriptor_data.seed,
+        seed,
         fn_index,
         DESC_NATIVE_COUNT,
         "native.count",
@@ -1699,18 +1774,103 @@ fn decode_fn_token<'ctx>(
     builder: &amice_plugin::inkwell::builder::Builder<'ctx>,
     i64_type: IntType<'ctx>,
     token: IntValue<'ctx>,
-    seed: u64,
+    seed: IntValue<'ctx>,
 ) -> anyhow::Result<IntValue<'ctx>> {
-    let unrotated = rotate_right_i64(
+    let rot = emit_token_rot(builder, i64_type, seed, "token.rot")?;
+    let unrotated = rotate_right_i64(builder, i64_type, token, rot, "token.ror")?;
+    let xor_term = emit_token_xor(builder, i64_type, seed, "token.xor")?;
+    let unxor = builder.build_xor(unrotated, xor_term, "token.unxor")?;
+    let add_term = emit_token_add(builder, i64_type, seed, "token.add")?;
+    let unsub = builder.build_int_sub(unxor, add_term, "token.unadd")?;
+    Ok(builder.build_int_mul(unsub, i64_type.const_int(FN_TOKEN_MUL_INV, false), "token.index")?)
+}
+
+/// 以 SSA 形式重建 wrapper 侧 token 的加数项，保证产物里不出现 `token_add(seed)` 常量。
+fn emit_token_add<'ctx>(
+    builder: &amice_plugin::inkwell::builder::Builder<'ctx>,
+    i64_type: IntType<'ctx>,
+    seed: IntValue<'ctx>,
+    name: &str,
+) -> anyhow::Result<IntValue<'ctx>> {
+    let mixed = builder.build_xor(
+        seed,
+        i64_type.const_int(0x4f1b_6d86_32c7_49e1, false),
+        &format!("{name}.seed"),
+    )?;
+    emit_splitmix64(builder, i64_type, mixed, name)
+}
+
+fn emit_token_xor<'ctx>(
+    builder: &amice_plugin::inkwell::builder::Builder<'ctx>,
+    i64_type: IntType<'ctx>,
+    seed: IntValue<'ctx>,
+    name: &str,
+) -> anyhow::Result<IntValue<'ctx>> {
+    let mixed = builder.build_xor(
+        seed,
+        i64_type.const_int(0xb204_9f63_a8ce_9d35, false),
+        &format!("{name}.seed"),
+    )?;
+    emit_splitmix64(builder, i64_type, mixed, name)
+}
+
+fn emit_token_rot<'ctx>(
+    builder: &amice_plugin::inkwell::builder::Builder<'ctx>,
+    i64_type: IntType<'ctx>,
+    seed: IntValue<'ctx>,
+    name: &str,
+) -> anyhow::Result<IntValue<'ctx>> {
+    let mixed = builder.build_xor(
+        seed,
+        i64_type.const_int(0x63d2_97f8_9b44_0c11, false),
+        &format!("{name}.seed"),
+    )?;
+    let raw = emit_splitmix64(builder, i64_type, mixed, &format!("{name}.raw"))?;
+    let masked = builder.build_and(raw, i64_type.const_int(63, false), &format!("{name}.masked"))?;
+    let is_zero = builder.build_int_compare(
+        IntPredicate::EQ,
+        masked,
+        i64_type.const_zero(),
+        &format!("{name}.zero"),
+    )?;
+    Ok(builder
+        .build_select(is_zero, i64_type.const_int(1, false), masked, name)?
+        .into_int_value())
+}
+
+/// 以 SSA seed 生成 wrapper 传给 dispatcher 的 opaque function token。
+///
+/// token 与 `decode_fn_token` 严格互逆，且所有 seed 派生量都在运行期计算，
+/// 因此产物里不存在任何可以直接还原 seed 或 fn_index 的常量。
+pub(crate) fn emit_obfuscated_fn_token<'ctx>(
+    builder: &amice_plugin::inkwell::builder::Builder<'ctx>,
+    i64_type: IntType<'ctx>,
+    fn_index: usize,
+    seed: IntValue<'ctx>,
+    name: &str,
+) -> anyhow::Result<IntValue<'ctx>> {
+    let index_component = builder.build_int_mul(
+        i64_type.const_int(fn_index as u64, false),
+        i64_type.const_int(FN_TOKEN_MUL, false),
+        &format!("{name}.index"),
+    )?;
+    let with_add = builder.build_int_add(
+        index_component,
+        emit_token_add(builder, i64_type, seed, &format!("{name}.add"))?,
+        &format!("{name}.with.add"),
+    )?;
+    let mixed = builder.build_xor(
+        with_add,
+        emit_token_xor(builder, i64_type, seed, &format!("{name}.xor"))?,
+        &format!("{name}.mixed"),
+    )?;
+    rotate_left_i64(
         builder,
         i64_type,
-        token,
-        i64_type.const_int(token_rot(seed), false),
-        "token.ror",
-    )?;
-    let unxor = builder.build_xor(unrotated, i64_type.const_int(token_xor(seed), false), "token.unxor")?;
-    let unsub = builder.build_int_sub(unxor, i64_type.const_int(token_add(seed), false), "token.unadd")?;
-    Ok(builder.build_int_mul(unsub, i64_type.const_int(FN_TOKEN_MUL_INV, false), "token.index")?)
+        mixed,
+        emit_token_rot(builder, i64_type, seed, &format!("{name}.rot"))?,
+        name,
+    )
 }
 
 fn read_descriptor_field<'ctx>(
@@ -1718,7 +1878,7 @@ fn read_descriptor_field<'ctx>(
     i64_type: IntType<'ctx>,
     descriptor_global: GlobalValue<'ctx>,
     descriptor_words: u32,
-    seed: u64,
+    seed: IntValue<'ctx>,
     fn_index: IntValue<'ctx>,
     field_index: usize,
     name: &str,
@@ -1747,7 +1907,7 @@ fn read_descriptor_field<'ctx>(
 fn decrypt_descriptor_field<'ctx>(
     builder: &amice_plugin::inkwell::builder::Builder<'ctx>,
     i64_type: IntType<'ctx>,
-    seed: u64,
+    seed: IntValue<'ctx>,
     fn_index: IntValue<'ctx>,
     field_index: usize,
     encrypted: IntValue<'ctx>,
@@ -1775,7 +1935,7 @@ struct RuntimeDescriptorFieldKey<'ctx> {
 fn emit_descriptor_field_key<'ctx>(
     builder: &amice_plugin::inkwell::builder::Builder<'ctx>,
     i64_type: IntType<'ctx>,
-    seed: u64,
+    seed: IntValue<'ctx>,
     fn_index: IntValue<'ctx>,
     field_index: usize,
 ) -> anyhow::Result<RuntimeDescriptorFieldKey<'ctx>> {
@@ -1784,7 +1944,7 @@ fn emit_descriptor_field_key<'ctx>(
         i64_type.const_int(0xd6e8_feb8_6659_fd93, false),
         "descriptor.key.index",
     )?;
-    let with_seed = builder.build_xor(index_component, i64_type.const_int(seed, false), "descriptor.key.seed")?;
+    let with_seed = builder.build_xor(index_component, seed, "descriptor.key.seed")?;
     let base = builder.build_xor(
         with_seed,
         i64_type.const_int((field_index as u64).wrapping_mul(0xa5a3_56e5_2c1b_4f27), false),
@@ -1831,7 +1991,7 @@ fn emit_descriptor_field_key<'ctx>(
 fn emit_descriptor_guard<'ctx>(
     builder: &amice_plugin::inkwell::builder::Builder<'ctx>,
     i64_type: IntType<'ctx>,
-    seed: u64,
+    seed: IntValue<'ctx>,
     fn_index: IntValue<'ctx>,
 ) -> anyhow::Result<IntValue<'ctx>> {
     let index_component = builder.build_int_mul(
@@ -1839,11 +1999,7 @@ fn emit_descriptor_guard<'ctx>(
         i64_type.const_int(0xd1b5_4a32_d192_ed03, false),
         "descriptor.guard.index",
     )?;
-    let with_seed = builder.build_xor(
-        index_component,
-        i64_type.const_int(seed, false),
-        "descriptor.guard.seed",
-    )?;
+    let with_seed = builder.build_xor(index_component, seed, "descriptor.guard.seed")?;
     let guard_seed = builder.build_xor(
         with_seed,
         i64_type.const_int(0xa826_9d7b_5a21_1f4d, false),
@@ -1896,6 +2052,24 @@ fn rotate_right_i64<'ctx>(
         &format!("{name}.left.amount"),
     )?;
     let left = builder.build_left_shift(value, left_amount, &format!("{name}.left"))?;
+    Ok(builder.build_or(left, right, name)?)
+}
+
+fn rotate_left_i64<'ctx>(
+    builder: &amice_plugin::inkwell::builder::Builder<'ctx>,
+    i64_type: IntType<'ctx>,
+    value: IntValue<'ctx>,
+    amount: IntValue<'ctx>,
+    name: &str,
+) -> anyhow::Result<IntValue<'ctx>> {
+    let amount = builder.build_and(amount, i64_type.const_int(63, false), &format!("{name}.amount"))?;
+    let left = builder.build_left_shift(value, amount, &format!("{name}.left"))?;
+    let right_amount = builder.build_and(
+        builder.build_int_sub(i64_type.const_zero(), amount, &format!("{name}.neg"))?,
+        i64_type.const_int(63, false),
+        &format!("{name}.right.amount"),
+    )?;
+    let right = builder.build_right_shift(value, right_amount, false, &format!("{name}.right"))?;
     Ok(builder.build_or(left, right, name)?)
 }
 
