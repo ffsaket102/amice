@@ -122,9 +122,10 @@ pub(crate) fn emit_seed_value<'ctx>(
     name: &str,
 ) -> anyhow::Result<IntValue<'ctx>> {
     let mut accumulator: Option<IntValue<'ctx>> = None;
+    let words_type = i64_type.array_type(SEED_SHARE_COUNT);
     for index in 0..SEED_SHARE_COUNT as u64 {
         let slot = builder.build_in_bounds_gep2(
-            i64_type,
+            words_type,
             material.words_global.as_pointer_value(),
             &[i64_type.const_zero(), i64_type.const_int(index, false)],
             &format!("{name}.word.ptr"),
