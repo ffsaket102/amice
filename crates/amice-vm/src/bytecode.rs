@@ -4632,7 +4632,9 @@ pc = next # 执行继续到下一条字节码指令
         verify_profile(&profile).expect("verified default profile");
         let function = add_function();
 
-        let plain = BytecodeEncoder::new(&profile).encode(&function).expect("plain bytecode");
+        let plain = BytecodeEncoder::new(&profile)
+            .encode(&function)
+            .expect("plain bytecode");
         let seeded = BytecodeEncoder::new(&profile)
             .with_build_seed(0x0123_4567_89ab_cdef)
             .encode(&function)

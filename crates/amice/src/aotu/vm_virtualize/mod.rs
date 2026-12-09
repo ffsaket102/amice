@@ -700,13 +700,7 @@ fn rewrite_as_wrapper<'ctx>(
     // wrapper 负责把原函数的整数和指针参数扩展或转换成 i64，再在返回时还原成原 LLVM 类型。
     // token 由运行期恢复的 seed 计算，产物里不留下任何等于 seed 或 token 的常量。
     let seed_value = runtime::emit_seed_value(&builder, i64_type, seed_material, "amice.vm.seed")?;
-    let fn_token = runtime::emit_obfuscated_fn_token(
-        &builder,
-        i64_type,
-        fn_index,
-        seed_value,
-        "amice.vm.fn.token",
-    )?;
+    let fn_token = runtime::emit_obfuscated_fn_token(&builder, i64_type, fn_index, seed_value, "amice.vm.fn.token")?;
 
     let arg_slots_type = i64_type.array_type(HOST_VM_MAX_ARGS as u32);
     let arg_slots = builder.build_alloca(arg_slots_type, "amice.vm.arg.slots")?;
@@ -1719,7 +1713,12 @@ fn safe_symbol_suffix(name: &str) -> String {
 fn descriptor_group_suffix(profile: &ProfilePackage, safe_names: &[&str], build_seed: u64) -> String {
     let first = safe_names.first().copied().unwrap_or("module");
     let seed = descriptor_table_seed(profile, safe_names, build_seed);
-    format!("{}.n{}.h{:016x}", first, safe_names.len(), opaque_symbol_hash(seed, build_seed))
+    format!(
+        "{}.n{}.h{:016x}",
+        first,
+        safe_names.len(),
+        opaque_symbol_hash(seed, build_seed)
+    )
 }
 
 /// 内部符号后缀只用于唯一性，不能成为还原 seed 的入口。

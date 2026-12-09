@@ -19,8 +19,8 @@ use amice_plugin::inkwell::llvm_sys::prelude::LLVMValueRef;
 use amice_plugin::inkwell::module::{Linkage, Module};
 use amice_plugin::inkwell::types::{ArrayType, FunctionType, IntType, PointerType};
 use amice_plugin::inkwell::values::{
-    AsValueRef, BasicMetadataValueEnum, BasicValue, FloatValue, FunctionValue, GlobalValue, IntValue,
-    PointerValue, UnnamedAddress,
+    AsValueRef, BasicMetadataValueEnum, BasicValue, FloatValue, FunctionValue, GlobalValue, IntValue, PointerValue,
+    UnnamedAddress,
 };
 use amice_plugin::inkwell::{
     AddressSpace, AtomicOrdering, AtomicRMWBinOp, FloatPredicate as LlvmFloatPredicate, IntPredicate,
@@ -1827,12 +1827,8 @@ fn emit_token_rot<'ctx>(
     )?;
     let raw = emit_splitmix64(builder, i64_type, mixed, &format!("{name}.raw"))?;
     let masked = builder.build_and(raw, i64_type.const_int(63, false), &format!("{name}.masked"))?;
-    let is_zero = builder.build_int_compare(
-        IntPredicate::EQ,
-        masked,
-        i64_type.const_zero(),
-        &format!("{name}.zero"),
-    )?;
+    let is_zero =
+        builder.build_int_compare(IntPredicate::EQ, masked, i64_type.const_zero(), &format!("{name}.zero"))?;
     Ok(builder
         .build_select(is_zero, i64_type.const_int(1, false), masked, name)?
         .into_int_value())
