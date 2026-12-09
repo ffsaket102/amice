@@ -65,22 +65,24 @@ const DESC_GUARD: usize = 7;
 const FN_TOKEN_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
 const FN_TOKEN_MUL_INV: u64 = 0xf1de_83e1_9937_733d;
 
-/// `SeedMaterial` 私有全局中的 i64 字数：3 个随机掩码 + 1 个 seed 分享字。
+/// `SeedMaterial` 私有全局中的 i64 字数：3 个掩码字 + 1 个 seed 分享字。
 const SEED_SHARE_COUNT: u32 = 4;
 
 /// runtime 恢复 descriptor/bytecode seed 所需的私有材料。
 ///
-/// seed 被拆成 4 个字写入只读私有全局：其中 3 个字是每次构建随机生成的掩码，
-/// 第 4 个字是 `seed ^ splitmix(w0) ^ splitmix(w1) ^ splitmix(w2)`。产物里既没有等于
-/// seed 的 `imm64`，也没有任何单个全局字能直接还原 seed；runtime 必须真正执行这条
-/// 恢复链才能拿到解密 descriptor 表所需的 seed。
+/// seed 被拆成 4 个字写入只读私有全局：其中 3 个字是由 seed 确定性派生的掩码，
+/// 第 4 个字是 `seed ^ splitmix(w0) ^ splitmix(w1) ^ splitmix(w2)`。产物里没有等于
+/// seed 的 `imm64`，也没有任何单个全局字等于 seed；静态工具必须识别并重放这条
+/// 恢复链才能拿到 decryptor 所需的 seed。注意这只是提高静态分析门槛，不是密码学
+/// 保密：4 个字都在二进制里，能执行恢复链的静态/动态工具最终仍可还原 seed。
 #[derive(Clone, Copy)]
 pub(crate) struct SeedMaterial<'ctx> {
     words_global: GlobalValue<'ctx>,
 }
 
-/// 生成 seed 分享全局。每次构建的新 seed 会得到新的随机分享，因此同一 profile、
-/// 同一函数集合在不同构建里不再产生可复用的 descriptor 解密常量。
+/// 生成 seed 分享全局。分享字由 seed 确定性派生，因此显式设置 `AMICE_VM_SEED`
+/// 可以复现同一份产物；不设置时 seed 每次构建随机，同一 profile、同一函数集合在
+/// 不同构建里不会产生可复用的 descriptor 解密常量。
 pub(crate) fn emit_seed_material<'ctx>(
     module: &mut Module<'ctx>,
     group_suffix: &str,
@@ -89,9 +91,18 @@ pub(crate) fn emit_seed_material<'ctx>(
 ) -> anyhow::Result<SeedMaterial<'ctx>> {
     let ctx = module.get_context();
     let i64_type = ctx.i64_type();
-    let w0: u64 = rand::random();
-    let w1: u64 = rand::random();
-    let w2: u64 = rand::random();
+    // 分享字必须由 seed 确定性派生，`AMICE_VM_SEED` 才能完整复现同一份产物。
+    // 这里用 SipHash 而不是 splitmix64：splitmix64 是双射，任何单个分享字都能一步
+    // 反推出 seed；SipHash 让单个字不再直接映射回 seed（恢复仍需重放完整组合链）。
+    let share = |domain: u64| {
+        let mut hasher = DefaultHasher::new();
+        seed.hash(&mut hasher);
+        domain.hash(&mut hasher);
+        hasher.finish()
+    };
+    let w0 = share(0x6d09_4b21_3a87_c5e1);
+    let w1 = share(0x1f4c_9e73_b206_8d5a);
+    let w2 = share(0xc37a_5810_6fe2_94b3);
     let w3 = seed ^ splitmix64(w0) ^ splitmix64(w1) ^ splitmix64(w2);
     let values = [w0, w1, w2, w3]
         .into_iter()
